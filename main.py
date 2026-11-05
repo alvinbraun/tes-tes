@@ -1026,7 +1026,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
     try:
         await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg, parse_mode="Markdown", reply_markup=reply_kb)
-        await update.message.reply_text("...")
+        await update.message.reply_text("")
     except Exception as e:
         logger.error(f"Gagal: {e}")
 
