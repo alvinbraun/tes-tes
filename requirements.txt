@@ -1,4 +1,3 @@
-python-telegram-bot==21.6
-telethon==1.36.0
-httpx
-python-dotenv
+python-telegram-bot>=20,<23
+telethon>=1.34,<2
+httpx>=0.27,<1
