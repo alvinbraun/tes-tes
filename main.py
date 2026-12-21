@@ -739,7 +739,7 @@ async def cek_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = context.args[0].lower().lstrip("@")
     text = f"Web (t.me): {await check_web(u)}"
     if clients:
-        c = get_available_client()
+        c = get_next_available_client()
         if c:
             try:
                 ok = await asyncio.wait_for(c(functions.account.CheckUsernameRequest(u)), timeout=8.0)
@@ -979,32 +979,27 @@ def variant_keyboard(mode_key, base, page, total_pages):
 async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query.strip()
     user = update.inline_query.from_user
-    uid = user.id
 
-    if uid in BANNED_USERS:
+    if user.id in BANNED_USERS:
         return
 
-    save_user(uid)
+    save_user(user.id)
 
     if not query:
         results = [
             InlineQueryResultArticle(
                 id="help",
                 title="Username Hunter",
-                description="Ketik username untuk memilih kategori scan.",
+                description="Ketik username untuk memilih kategori.",
                 input_message_content=InputTextMessageContent(
                     "Contoh: @sunless2bot adnan"
                 )
             )
         ]
-
         await update.inline_query.answer(results, cache_time=1)
         return
 
     parts = query.replace("@", " ").split()
-
-    # Username saja: buka menu kategori.
-    # Format lama seperti "uncommon adnan" tetap didukung.
     mode_key, base = parse_mode_base(parts)
 
     if not base:
@@ -1016,11 +1011,10 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     results = []
+    query_id = str(int(time.time() * 1000))
 
-    # Jika input hanya username, tampilkan kategori scan.
+    # Input hanya username: tampilkan menu kategori scan.
     if len(parts) == 1:
-        buttons = []
-
         category_modes = [
             ("tamhur", "TAMHUR"),
             ("tamping", "TAMPING"),
@@ -1033,6 +1027,8 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ("tidakrata", "TIDAK RATA"),
             ("vokal", "VOKAL"),
         ]
+
+        buttons = []
 
         for mode, label in category_modes:
             if len(base) < min_base_len(mode):
@@ -1053,30 +1049,40 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if rows:
             results.append(
                 InlineQueryResultArticle(
-                    id=f"menu_{int(time.time())}",
+                    id=f"menu_{query_id}",
                     title=f"Pilih kategori scan @{base}",
-                    description="Pilih kategori untuk memeriksa username available.",
+                    description="Pilih kategori untuk mengecek username available.",
                     input_message_content=InputTextMessageContent(
-                        f"Username Hunter\n\n"
-                        f"Target: @{base}\n"
-                        f"Pilih kategori scan di bawah."
+                        f"Username Hunter\n\nTarget: @{base}\n"
+                        "Pilih kategori scan di bawah."
                     ),
                     reply_markup=InlineKeyboardMarkup(rows)
                 )
             )
+        else:
+            results.append(
+                InlineQueryResultArticle(
+                    id=f"short_{query_id}",
+                    title=f"Username @{base} terlalu pendek",
+                    description="Belum memenuhi minimal karakter untuk scan.",
+                    input_message_content=InputTextMessageContent(
+                        f"Username @{base} terlalu pendek untuk scan."
+                    )
+                )
+            )
 
-        # Varian tetap tersedia, menggunakan tamhur sebagai tampilan awal.
+        # List varian default tetap menggunakan TAMHUR.
         mode_key = "tamhur"
 
     else:
+        # Input dengan mode, misalnya: uncommon adnan
         if not is_valid_mode(mode_key):
             return
 
         min_len = min_base_len(mode_key)
+        mode_label = resolve_mode(mode_key)[1]
 
         if len(base) >= min_len:
-            label = resolve_mode(mode_key)[1]
-
             keyboard = InlineKeyboardMarkup([[
                 InlineKeyboardButton(
                     "Mulai Scan",
@@ -1086,17 +1092,30 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             results.append(
                 InlineQueryResultArticle(
-                    id=f"scan_{int(time.time())}",
-                    title=f"Scan @{base} ({label})",
-                    description="Tekan tombol untuk memasukkan scan ke antrean.",
+                    id=f"scan_{query_id}",
+                    title=f"Scan @{base} ({mode_label})",
+                    description="Tekan untuk memasukkan scan ke antrean.",
                     input_message_content=InputTextMessageContent(
-                        f"Scan @{base} ({label}) siap dimulai."
+                        f"Scan @{base} ({mode_label}) siap dimulai."
                     ),
                     reply_markup=keyboard
                 )
             )
+        else:
+            results.append(
+                InlineQueryResultArticle(
+                    id=f"short_{query_id}",
+                    title=f"Scan tidak tersedia (minimal {min_len} huruf)",
+                    description=f"@{base} hanya memiliki {len(base)} huruf.",
+                    input_message_content=InputTextMessageContent(
+                        f"Mode {mode_label} membutuhkan minimal "
+                        f"{min_len} huruf. @{base} hanya memiliki "
+                        f"{len(base)} huruf."
+                    )
+                )
+            )
 
-    # Daftar varian tetap dipertahankan.
+    # Daftar varian tetap tersedia dan tidak melakukan pengecekan.
     list_text, list_markup, n_items = render_variant_page(
         mode_key, base, 0
     )
@@ -1104,7 +1123,7 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if n_items:
         results.append(
             InlineQueryResultArticle(
-                id=f"list_{int(time.time())}",
+                id=f"list_{query_id}",
                 title=f"Daftar varian @{base}",
                 description=f"Tampilkan {n_items} variasi username.",
                 input_message_content=InputTextMessageContent(list_text),
@@ -1115,33 +1134,6 @@ async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if results:
         await update.inline_query.answer(results, cache_time=1)
 
-        # Terlalu pendek untuk cek available, list varian di bawah tetap bisa
-        results = [
-            InlineQueryResultArticle(
-                id=f"m{int(time.time())}",
-                title=f"Scan tidak tersedia (min {min_len} huruf)",
-                description=f"@{base} cuma {len(base)} huruf, scan {mode_label} butuh minimal {min_len}. List varian tetap bisa.",
-                input_message_content=InputTextMessageContent(
-                    f"Scan {mode_label} butuh username minimal {min_len} huruf. "
-                    f"@{base} cuma {len(base)} huruf."
-                )
-            )
-        ]
-
-    # Daftar semua varian (tanpa cek available, tanpa minimal huruf)
-    list_text, list_markup, n_items = render_variant_page(mode_key, base, 0)
-    if n_items:
-        results.append(
-            InlineQueryResultArticle(
-                id=f"l{int(time.time())}",
-                title=f"Varian {base} ({mode_label})",
-                description=f"Tampilkan list {n_items} varian username (bukan username checker)",
-                input_message_content=InputTextMessageContent(list_text),
-                reply_markup=list_markup
-            )
-        )
-
-    await update.inline_query.answer(results, cache_time=1)
 
 # ================== CALLBACK QUERY HANDLER ==================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
