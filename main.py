@@ -630,6 +630,39 @@ def enqueue_scan(user_id, inline_msg_id, mode_key, base):
 
     return True, position
 
+# ================== SCAN RESULT PAGINATION ==================
+
+def chunk_results(items, chunk_size=15):
+    return [
+        items[i:i + chunk_size]
+        for i in range(0, len(items), chunk_size)
+    ]
+
+
+def build_pagination_keyboard(page, total_pages, base, mode_key):
+    if total_pages <= 1:
+        return None
+
+    buttons = []
+
+    if page > 0:
+        buttons.append(
+            InlineKeyboardButton(
+                "⬅️ Sebelumnya",
+                callback_data=f"page_{mode_key}_{base}_{page - 1}"
+            )
+        )
+
+    if page < total_pages - 1:
+        buttons.append(
+            InlineKeyboardButton(
+                "Selanjutnya ➡️",
+                callback_data=f"page_{mode_key}_{base}_{page + 1}"
+            )
+        )
+
+    return InlineKeyboardMarkup([buttons])
+
 # ---------- Pantauan lewat web (tanpa akun Telethon) ----------
 WEB_CLIENT = None
 
