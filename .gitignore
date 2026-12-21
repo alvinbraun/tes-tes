@@ -1,12 +1,13 @@
 .env
+.env.*
+!.env.example
+
 *.session
 *.session-journal
+
 __pycache__/
 *.pyc
-venv/
-.venv/
+*.pyo
 
-# data runtime bot (jangan di-commit)
-banned.txt
-users.txt
-watch.txt
+.venv/
+venv/
