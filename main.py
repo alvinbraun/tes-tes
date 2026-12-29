@@ -7,15 +7,14 @@ import asyncio
 import random
 import httpx
 
-# Setup logging
+
 logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-# Sembunyikan log internal MTProtoSender Telethon agar terminal bersih
 logging.getLogger("telethon.network.mtprotosender").setLevel(logging.WARNING)
 logging.getLogger("telethon.network.telegrambarebodysender").setLevel(logging.WARNING)
 
-# Load dotenv jika dijalankan secara lokal
+
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -33,30 +32,29 @@ from telegram.ext import (
     ApplicationBuilder, CommandHandler,
     InlineQueryHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 )
-# [TAMBAHAN] untuk fitur auto-ban saat left channel
-from telegram import ChatMember
-from telegram.ext import ChatMemberHandler
 
-# Configuration from Environment Variables
+# Config
 API_ID = os.getenv("API_ID")
 API_HASH = os.getenv("API_HASH")
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-
-# [TAMBAHAN] Channel yang dipantau untuk auto-ban saat user left (bot harus admin di channel ini)
-AUTOBAN_CHANNELS = {-1003870610445}
 
 DATA_DIR = "./"
 BAN_FILE = f"{DATA_DIR}banned.txt"
 USER_FILE = f"{DATA_DIR}users.txt"
 WATCH_FILE = f"{DATA_DIR}watch.txt"
 
-# Pengaturan pemantauan (bisa diubah lewat env)
-# /pantau selalu lewat web (t.me), TIDAK pakai akun Telethon.
-# Akun Telethon hanya dipakai untuk scan username available (inline) dan /cek.
+
 WATCH_INTERVAL = float(os.getenv("WATCH_INTERVAL", "20"))  # jeda antar putaran (detik)
 WATCH_DELAY_MIN = float(os.getenv("WATCH_DELAY_MIN", "1.0"))  # jeda antar cek username
 WATCH_DELAY_MAX = float(os.getenv("WATCH_DELAY_MAX", "2.0"))
+
+WATCH_ACCOUNT = int(os.getenv("WATCH_ACCOUNT", "0"))
+# 1 = langsung keep (bikin channel publik), 0 = cuma kirim notif
+WATCH_AUTOCLAIM = os.getenv("WATCH_AUTOCLAIM", "0") == "1"
+# 1 = pantau tanpa akun sama sekali (cek halaman t.me lewat HTTP), cuma bisa notif
+WATCH_USE_WEB = os.getenv("WATCH_USE_WEB", "0") == "1"
+WATCH_ACCOUNT = int(os.getenv("WATCH_ACCOUNT", "0"))  # 0 = pakai semua akun, 3 = hanya SESSION_3
 
 BANNED_USERS = set()
 clients = []
@@ -68,35 +66,11 @@ ALL_USERS = set()
 
 # Cache sementara hasil scan per inline message id
 SCAN_CACHE = {}
-# ================== GLOBAL SCAN QUEUE ==================
-SCAN_QUEUE = asyncio.Queue()
-SCAN_USER_IDS = set()
-SCAN_ACTIVE = None
-SCAN_WORKER_TASK = None
-
-# Maksimal worker pengecekan dalam satu scan.
-# Tidak membatasi jumlah kandidat.
-SCAN_WORKERS = 10
-
-# Mencegah terlalu sering mengedit pesan Telegram.
-SCAN_UPDATE_INTERVAL = 3.0
-
 
 # Pantauan aktif: {(mode_key, base): asyncio.Task}
 WATCHERS = {}
 
-# Username valid untuk scan/pantau (cek available): minimal 5 karakter
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{4,31}$")
-# Username valid untuk list varian: format tetap valid, tapi tanpa batas minimal huruf
-USERNAME_LOOSE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
-
-
-def min_base_len(mode_key):
-    """Minimal huruf username dasar untuk scan/pantau (cek available).
-    ganhur & switch = 5, mode lain (penambahan satu huruf dll) = 4."""
-    m = mode_key.split(".")[0]
-    return 5 if m in ("ganhur", "switch") else 4
-
 
 # ================== PERSISTENCE & BAN MANAGEMENT ==================
 def load_users():
@@ -219,17 +193,13 @@ LETTER_SETS = {
     "vokal": vokal,
     "cadel": "wycl",
 }
-LETTER_LABELS = {"all": "semua", "rata": "rata", "tidakrata": "tidak rata", "vokal": "vokal", "cadel": "cadel", "uncommon": "uncommon"}
+LETTER_LABELS = {"all": "semua", "rata": "rata", "tidakrata": "tidak rata", "vokal": "vokal", "cadel": "cadel"}
 LETTER_MODES = ("tamping", "tamhur", "tamdal")
 
 def resolve_mode(mode_key):
-    """'tamping' atau 'tamping.rata' -> (fungsi_generator, label). None kalau tidak valid.
-    'tamping.uncommon' = pilihan uncommon di list varian tamping/tamhur/tamdal
-    (isinya sama dengan mode uncommon)."""
+    """'tamping' atau 'tamping.rata' -> (fungsi_generator, label). None kalau tidak valid."""
     if "." in mode_key:
         m, ls = mode_key.split(".", 1)
-        if m in LETTER_MODES and ls == "uncommon":
-            return GENERATORS["uncommon"]
         if m in LETTER_MODES and ls in LETTER_SETS:
             func, mlabel = GENERATORS[m]
             letters = LETTER_SETS[ls]
@@ -242,428 +212,207 @@ def is_valid_mode(mode_key):
 
 # ================== CORE LOGIC ==================
 async def init_clients():
-    global clients
-
-    clients.clear()
-    CLIENT_BY_SLOT.clear()
-    client_cooldown.clear()
-    client_acc.clear()
-
     if not API_ID or not API_HASH:
-        logger.error("API_ID atau API_HASH kosong!")
+        logger.error("❌ API_ID atau API_HASH kosong!")
         return
-
-    for i in range(1, 11):
+    for i in range(1, 21):
         session_str = os.getenv(f"SESSION_{i}")
-
         if not session_str:
-            logger.warning(f"SESSION_{i} tidak ditemukan.")
             continue
-
-        c = None
-
         try:
-            c = TelegramClient(
-                StringSession(session_str),
-                int(API_ID),
-                API_HASH
-            )
-
+            c = TelegramClient(StringSession(session_str), int(API_ID), API_HASH)
             await c.connect()
-
-            if not await c.is_user_authorized():
-                logger.warning(f"SESSION_{i} belum terotorisasi.")
+            if await c.is_user_authorized():
+                clients.append(c)
+                CLIENT_BY_SLOT[i] = c
+                client_cooldown[c] = 0
+                client_acc[c] = i
+                logger.info(f"✅ acc{i} (StringSession) Ready")
+            else:
                 await c.disconnect()
-                continue
-
-            clients.append(c)
-            CLIENT_BY_SLOT[i] = c
-            client_cooldown[c] = 0
-            client_acc[c] = i
-
-            logger.info(f"✅ acc{i} berhasil terhubung.")
-
         except Exception as e:
-            logger.error(f"Gagal memuat SESSION_{i}: {e}")
+            logger.debug(f"Gagal memuat SESSION_{i}: {e}")
 
-            if c:
-                try:
-                    await c.disconnect()
-                except Exception:
-                    pass
+def get_available_client():
+    global client_index
+    now = time.time()
+    available = [c for c in clients if client_cooldown[c] <= now]
+    if not available: return None
+    client = available[client_index % len(available)]
+    client_index += 1
+    return client
 
-    logger.info(f"Total akun aktif: {len(clients)}/10")
+def chunk_results(items, chunk_size=15):
+    return [items[i:i + chunk_size] for i in range(0, len(items), chunk_size)]
 
-# ================== USERNAME WATCHER (ADMIN ONLY, WEB ONLY) ==================
-def build_candidates(mode_key, base, strict=True):
-    """strict=True  -> untuk scan/pantau (cek available): ada minimal huruf
-                       (base min 4, ganhur/switch min 5, hasil min 5 karakter).
-       strict=False -> untuk list varian: tanpa minimal huruf."""
-    if strict and len(base) < min_base_len(mode_key):
-        return []
+def build_pagination_keyboard(current_page, total_pages, target_base, mode_key):
+    if total_pages <= 1:
+        return None
+
+    buttons = []
+    for i in range(total_pages):
+        label = f"• {i+1} •" if i == current_page else f"{i+1}"
+        buttons.append(InlineKeyboardButton(label, callback_data=f"page_{mode_key}_{target_base}_{i}"))
+
+    return InlineKeyboardMarkup([buttons])
+
+# ================== USERNAME WATCHER (ADMIN ONLY) ==================
+def build_candidates(mode_key, base):
     gen_func, _ = resolve_mode(mode_key)
     raw = gen_func(base)
-    if mode_key == "uncommon" or mode_key.endswith(".uncommon"):
+    if mode_key == "uncommon":
         raw += gen_canon(base)
-    pattern = USERNAME_RE if strict else USERNAME_LOOSE_RE
     result = []
     for u in sorted(set(raw)):
         if u == base:
             continue
-        if not pattern.match(u):
+        if not USERNAME_RE.match(u):
             continue
         if u.endswith("_") or "__" in u:
             continue
         result.append(u)
     return result
 
-# ================== SCAN QUEUE SYSTEM ==================
-
-def get_next_available_client():
-    """Mengambil akun yang tidak sedang cooldown."""
-    global client_index
-
-    now = time.time()
-
-    available = [
-        c for c in clients
-        if c.is_connected() and client_cooldown.get(c, 0) <= now
-    ]
-
-    if not available:
-        return None
-
-    client = available[client_index % len(available)]
-    client_index += 1
-
-    return client
-
-
-async def wait_for_available_client():
-    """
-    Menunggu sampai minimal satu akun siap.
-    Tidak membuang kandidat hanya karena semua akun sedang cooldown.
-    """
+async def wait_client():
     while True:
-        client = get_next_available_client()
+        if WATCH_ACCOUNT:
+            c = next((x for x in clients if client_acc.get(x) == WATCH_ACCOUNT), None)
+            if c and client_cooldown[c] <= time.time():
+                return c
+        else:
+            c = get_available_client()
+            if c:
+                return c
+        await asyncio.sleep(5)
 
-        if client:
-            return client
+async def wait_watch_client():
+    """Kalau WATCH_ACCOUNT diisi, selalu pakai akun itu (nunggu kalau lagi cooldown)."""
+    if WATCH_ACCOUNT:
+        c = CLIENT_BY_SLOT.get(WATCH_ACCOUNT)
+        if c:
+            while client_cooldown[c] > time.time():
+                await asyncio.sleep(5)
+            return c
+        logger.warning(f"WATCH_ACCOUNT={WATCH_ACCOUNT} tidak aktif, pakai rotasi akun.")
+    return await wait_client()
 
-        connected = [c for c in clients if c.is_connected()]
+async def claim_username(c, u):
+    """Keep username: bikin channel publik dengan username tsb di akun c."""
+    ch = None
+    try:
+        res = await c(functions.channels.CreateChannelRequest(
+            title=u, about="", broadcast=True
+        ))
+        ch = res.chats[0]
+        await c(functions.channels.UpdateUsernameRequest(channel=ch, username=u))
+        return True, ""
+    except FloodWaitError as e:
+        client_cooldown[c] = time.time() + e.seconds + 5
+        err = f"FloodWait {e.seconds}s"
+    except Exception as e:
+        err = f"{type(e).__name__}: {e}"
 
-        if not connected:
-            raise RuntimeError("Semua akun Telethon terputus.")
+    # Gagal set username -> hapus channel kosong yang sempat dibuat
+    if ch is not None:
+        try:
+            await c(functions.channels.DeleteChannelRequest(channel=ch))
+        except Exception:
+            pass
+    return False, err
 
-        now = time.time()
-
-        cooldowns = [
-            client_cooldown.get(c, 0)
-            for c in connected
-        ]
-
-        next_ready = min(cooldowns)
-        wait_time = max(1, next_ready - now)
-
-        logger.warning(
-            f"Semua akun cooldown. Menunggu {int(wait_time)} detik."
-        )
-
-        await asyncio.sleep(min(wait_time, 30))
-
-
-async def execute_queued_scan(app, job):
-    inline_msg_id = job["inline_msg_id"]
-    mode_key = job["mode_key"]
-    base = job["base"]
-    user_id = job["user_id"]
-
-    resolved = resolve_mode(mode_key)
-
-    if not resolved:
-        await app.bot.edit_message_text(
-            inline_message_id=inline_msg_id,
-            text="❌ Mode scan tidak valid."
-        )
-        return
-
-    _, lbl = resolved
-
+async def watch_loop(app, mode_key, base):
+    key = (mode_key, base)
+    lbl = resolve_mode(mode_key)[1]
     candidates = build_candidates(mode_key, base)
+    claim_fail_notified = set()
 
     if not candidates:
-        await app.bot.edit_message_text(
-            inline_message_id=inline_msg_id,
-            text=(
-                f"❌ Tidak ada kandidat valid untuk @{base} "
-                f"({lbl}). Minimal {min_base_len(mode_key)} huruf."
-            )
-        )
+        await app.bot.send_message(ADMIN_ID, f"❌ Tidak ada variasi valid untuk @{base} ({lbl}).")
+        WATCHERS.pop(key, None)
+        save_watchlist()
         return
 
-    if not clients:
-        await app.bot.edit_message_text(
-            inline_message_id=inline_msg_id,
-            text="❌ Tidak ada akun Telethon yang aktif."
-        )
-        return
-
-    total = len(candidates)
-    found = []
-    processed = 0
-    last_update = 0
-    update_lock = asyncio.Lock()
-
-    await app.bot.edit_message_text(
-        inline_message_id=inline_msg_id,
-        text=(
-            f"⏳ Scan dimulai\n"
-            f"Username: @{base}\n"
-            f"Kategori: {lbl}\n"
-            f"Kandidat: {total}\n"
-            f"Akun aktif: {len(clients)}/10\n\n"
-            f"Sedang memproses antrean..."
-        )
-    )
-
-    candidate_queue = asyncio.Queue()
-
-    for username in candidates:
-        candidate_queue.put_nowait(username)
-
-    async def update_progress(force=False):
-        nonlocal last_update
-
-        now = time.time()
-
-        async with update_lock:
-            if not force and now - last_update < SCAN_UPDATE_INTERVAL:
-                return
-
-            last_update = now
-
-            preview = "\n".join(found[:15])
-
-            text = (
-                f"🔎 Scanning @{base} ({lbl})\n"
-                f"Progress: {processed}/{total}\n"
-                f"Ditemukan: {len(found)}\n\n"
-            )
-
-            if preview:
-                text += preview
-                if len(found) > 15:
-                    text += f"\n... dan {len(found) - 15} lainnya"
-
-            try:
-                await app.bot.edit_message_text(
-                    inline_message_id=inline_msg_id,
-                    text=text
-                )
-            except Exception:
-                pass
-
-    async def check_one(username):
-        """
-        Cek satu kandidat.
-        Jika FloodWait, kandidat dicoba lagi setelah akun siap.
-        """
-        while True:
-            client = await wait_for_available_client()
-
-            try:
-                await asyncio.sleep(random.uniform(0.2, 0.4))
-
-                result = await asyncio.wait_for(
-                    client(
-                        functions.account.CheckUsernameRequest(username)
-                    ),
-                    timeout=8.0
-                )
-
-                return bool(result)
-
-            except FloodWaitError as e:
-                cooldown = time.time() + e.seconds + 5
-                client_cooldown[client] = cooldown
-
-                logger.warning(
-                    f"acc{client_acc.get(client, '?')} "
-                    f"FloodWait {e.seconds}s."
-                )
-
-                # Kandidat yang sama akan dicoba lagi.
-                continue
-
-            except asyncio.TimeoutError:
-                client_cooldown[client] = time.time() + 10
-                logger.warning(
-                    f"Timeout acc{client_acc.get(client, '?')} "
-                    f"pada @{username}."
-                )
-                continue
-
-            except Exception as e:
-                logger.warning(
-                    f"Gagal cek @{username}: {type(e).__name__}: {e}"
-                )
-                return None
-
-    async def worker():
-        nonlocal processed
-
-        while True:
-            try:
-                username = candidate_queue.get_nowait()
-            except asyncio.QueueEmpty:
-                return
-
-            try:
-                result = await check_one(username)
-
-                if result is True:
-                    found.append(f"🟢 @{username}")
-
-                processed += 1
-
-                await update_progress()
-
-            finally:
-                candidate_queue.task_done()
-
-    worker_count = min(SCAN_WORKERS, len(clients))
+    logger.info(f"👁️ Mulai memantau @{base} ({lbl}) - {len(candidates)} variasi")
 
     try:
-        await asyncio.gather(
-            *(worker() for _ in range(worker_count))
-        )
+        while True:
+            if not clients:
+                await asyncio.sleep(30)
+                continue
 
-        await update_progress(force=True)
+            for u in candidates:
+                available = False
+                # cek satu username, ulangi kalau akun kena limit
+                for _ in range(5):
+                    c = await wait_watch_client()
+                    try:
+                        available = await asyncio.wait_for(
+                            c(functions.account.CheckUsernameRequest(u)), timeout=8.0
+                        )
+                        break
+                    except FloodWaitError as e:
+                        logger.warning(f"⚠️ FloodWait {e.seconds}s (watch @{base})")
+                        client_cooldown[c] = time.time() + e.seconds + 5
+                        continue
+                    except asyncio.TimeoutError:
+                        client_cooldown[c] = time.time() + 10
+                        continue
+                    except Exception:
+                        available = False
+                        break
 
-        if not found:
-            final_text = (
-                f"❌ Scan selesai untuk @{base} ({lbl})\n\n"
-                f"Diperiksa: {processed}/{total}\n"
-                f"Tidak ditemukan username available."
-            )
+                if available and not WATCH_AUTOCLAIM:
+                    await app.bot.send_message(
+                        ADMIN_ID,
+                        f"🟢 @{u} available!\n"
+                        f"Dari pantauan: {lbl} {base}\n"
+                        f"Buruan ambil. Pantauan ini dihentikan."
+                    )
+                    WATCHERS.pop(key, None)
+                    save_watchlist()
+                    return
 
-            await app.bot.edit_message_text(
-                inline_message_id=inline_msg_id,
-                text=final_text
-            )
-            return
+                if available:
+                    ok, err = await claim_username(c, u)
+                    acc_no = client_acc.get(c, "?")
+                    if ok:
+                        await app.bot.send_message(
+                            ADMIN_ID,
+                            f"✅ Berhasil keep @{u}\n"
+                            f"Dari pantauan: {lbl} {base}\n"
+                            f"Akun: acc{acc_no} (dibuat sebagai channel publik)\n"
+                            f"Pantauan ini dihentikan."
+                        )
+                        WATCHERS.pop(key, None)
+                        save_watchlist()
+                        return
+                    else:
+                        logger.warning(f"Gagal keep @{u}: {err}")
+                        if u not in claim_fail_notified:
+                            claim_fail_notified.add(u)
+                            await app.bot.send_message(
+                                ADMIN_ID,
+                                f"⚠️ @{u} available tapi gagal di-keep oleh acc{acc_no}.\n"
+                                f"Alasan: {err}\n"
+                                f"Pantauan tetap jalan."
+                            )
 
-        pages = chunk_results(found, chunk_size=15)
+                await asyncio.sleep(random.uniform(WATCH_DELAY_MIN, WATCH_DELAY_MAX))
 
-        SCAN_CACHE[inline_msg_id] = {
-            "pages": pages,
-            "mode_label": lbl,
-            "base": base,
-            "mode_key": mode_key
-        }
-
-        page_text = (
-            f"✅ Hasil scan @{base} ({lbl})\n"
-            f"Diperiksa: {processed}/{total}\n"
-            f"Ditemukan: {len(found)} username\n\n"
-            + "\n".join(pages[0])
-        )
-
-        keyboard = build_pagination_keyboard(
-            0, len(pages), base, mode_key
-        )
-
-        await app.bot.edit_message_text(
-            inline_message_id=inline_msg_id,
-            text=page_text,
-            reply_markup=keyboard
-        )
-
+            await asyncio.sleep(WATCH_INTERVAL)
+    except asyncio.CancelledError:
+        logger.info(f"🛑 Pantauan @{base} ({lbl}) dibatalkan")
+        raise
     except Exception as e:
-        logger.exception(f"Scan error: {e}")
-
+        logger.error(f"Watcher @{base} ({lbl}) error: {e}")
+        WATCHERS.pop(key, None)
+        save_watchlist()
         try:
-            await app.bot.edit_message_text(
-                inline_message_id=inline_msg_id,
-                text=f"❌ Scan mengalami error: {type(e).__name__}"
-            )
+            await app.bot.send_message(ADMIN_ID, f"❌ Pantauan {lbl} {base} berhenti karena error: {e}")
         except Exception:
             pass
 
-
-async def scan_queue_worker(app):
-    global SCAN_ACTIVE
-
-    logger.info("✅ Global scan queue worker aktif.")
-
-    while True:
-        job = await SCAN_QUEUE.get()
-        SCAN_ACTIVE = job
-
-        try:
-            await execute_queued_scan(app, job)
-
-        except Exception:
-            logger.exception("Kesalahan pada scan queue.")
-
-        finally:
-            SCAN_USER_IDS.discard(job["user_id"])
-            SCAN_ACTIVE = None
-            SCAN_QUEUE.task_done()
-
-
-def enqueue_scan(user_id, inline_msg_id, mode_key, base):
-    if user_id in SCAN_USER_IDS:
-        return False, 0
-
-    position = SCAN_QUEUE.qsize() + (1 if SCAN_ACTIVE else 0) + 1
-
-    job = {
-        "user_id": user_id,
-        "inline_msg_id": inline_msg_id,
-        "mode_key": mode_key,
-        "base": base,
-    }
-
-    SCAN_USER_IDS.add(user_id)
-    SCAN_QUEUE.put_nowait(job)
-
-    return True, position
-
-# ================== SCAN RESULT PAGINATION ==================
-
-def chunk_results(items, chunk_size=15):
-    return [
-        items[i:i + chunk_size]
-        for i in range(0, len(items), chunk_size)
-    ]
-
-
-def build_pagination_keyboard(page, total_pages, base, mode_key):
-    if total_pages <= 1:
-        return None
-
-    buttons = []
-
-    if page > 0:
-        buttons.append(
-            InlineKeyboardButton(
-                "⬅️ Sebelumnya",
-                callback_data=f"page_{mode_key}_{base}_{page - 1}"
-            )
-        )
-
-    if page < total_pages - 1:
-        buttons.append(
-            InlineKeyboardButton(
-                "Selanjutnya ➡️",
-                callback_data=f"page_{mode_key}_{base}_{page + 1}"
-            )
-        )
-
-    return InlineKeyboardMarkup([buttons])
-
-# ---------- Pantauan lewat web (tanpa akun Telethon) ----------
+# ---------- Mode web (tanpa akun) ----------
 WEB_CLIENT = None
 
 def get_web_client():
@@ -697,20 +446,12 @@ async def check_web(u):
     return "free"
 
 async def watch_loop_web(app, mode_key, base):
-    """Pantau terus-menerus lewat web. Kirim notif tiap ada yang available,
-    tapi pantauan TIDAK berhenti sampai admin /batal."""
     key = (mode_key, base)
     lbl = resolve_mode(mode_key)[1]
     candidates = build_candidates(mode_key, base)
-    notified = set()  # username yang sudah dinotif sebagai available
-    stop_cmd = f"/batal {mode_key.replace('.', ' ')} {base}"
 
     if not candidates:
-        await app.bot.send_message(
-            ADMIN_ID,
-            f"❌ Tidak ada variasi valid untuk @{base} ({lbl}). "
-            f"Minimal {min_base_len(mode_key)} huruf untuk mode ini."
-        )
+        await app.bot.send_message(ADMIN_ID, f"❌ Tidak ada variasi valid untuk @{base} ({lbl}).")
         WATCHERS.pop(key, None)
         save_watchlist()
         return
@@ -728,24 +469,20 @@ async def watch_loop_web(app, mode_key, base):
                     logger.warning("⚠️ t.me rate limit, nunggu 60 detik")
                     await asyncio.sleep(60)
 
-                if state == "free" and u not in notified:
+                if state == "free":
                     # cek ulang sekali biar tidak salah notif
                     await asyncio.sleep(random.uniform(2, 4))
                     if await check_web(u) == "free":
-                        notified.add(u)
-                        try:
-                            await app.bot.send_message(
-                                ADMIN_ID,
-                                f"🟢 @{u} kelihatannya available!\n"
-                                f"Dari pantauan: {lbl} {base}\n"
-                                f"(dicek lewat web, belum tentu bisa diambil, coba langsung)\n"
-                                f"Pantauan tetap jalan. Stop: {stop_cmd}"
-                            )
-                        except Exception as e:
-                            logger.error(f"Gagal kirim notif available: {e}")
-                elif state == "taken" and u in notified:
-                    # sudah diambil lagi -> kalau nanti kosong lagi, dinotif ulang
-                    notified.discard(u)
+                        await app.bot.send_message(
+                            ADMIN_ID,
+                            f"🟢 @{u} kelihatannya available!\n"
+                            f"Dari pantauan: {lbl} {base}\n"
+                            f"(dicek lewat web, belum tentu bisa diambil, coba langsung)\n"
+                            f"Pantauan ini dihentikan."
+                        )
+                        WATCHERS.pop(key, None)
+                        save_watchlist()
+                        return
 
                 await asyncio.sleep(random.uniform(WATCH_DELAY_MIN, WATCH_DELAY_MAX))
 
@@ -772,7 +509,7 @@ async def cek_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     u = context.args[0].lower().lstrip("@")
     text = f"Web (t.me): {await check_web(u)}"
     if clients:
-        c = get_next_available_client()
+        c = get_available_client()
         if c:
             try:
                 ok = await asyncio.wait_for(c(functions.account.CheckUsernameRequest(u)), timeout=8.0)
@@ -781,32 +518,13 @@ async def cek_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 text += f"\nAkun: error {type(e).__name__}"
     await update.message.reply_text(text)
 
-async def limit_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """/limit : lihat status cooldown tiap akun Telethon."""
-    if update.effective_user.id != ADMIN_ID:
-        return
-    if not clients:
-        await update.message.reply_text("❌ Tidak ada akun Telethon yang aktif (cek SESSION_n / API_ID / API_HASH).")
-        return
-    now = time.time()
-    lines = []
-    for c in clients:
-        sisa = int(client_cooldown[c] - now)
-        acc = client_acc.get(c, "?")
-        if sisa <= 0:
-            lines.append(f"acc{acc}: ✅ ready")
-        else:
-            h, rem = divmod(sisa, 3600)
-            m, s = divmod(rem, 60)
-            lines.append(f"acc{acc}: ⏳ limit {h}j {m}m {s}d lagi")
-    await update.message.reply_text("\n".join(lines))
-
 def start_watch(app, mode_key, base):
     key = (mode_key, base)
     task = WATCHERS.get(key)
     if task and not task.done():
         return False
-    WATCHERS[key] = asyncio.create_task(watch_loop_web(app, mode_key, base))
+    loop_fn = watch_loop_web if WATCH_USE_WEB else watch_loop
+    WATCHERS[key] = asyncio.create_task(loop_fn(app, mode_key, base))
     save_watchlist()
     return True
 
@@ -834,7 +552,7 @@ def parse_mode_base(args):
     args = [a.lower().lstrip("@") for a in args if a]
     if not args:
         return None, None
-    if len(args) >= 3 and args[0] in LETTER_MODES and (args[1] in LETTER_SETS or args[1] == "uncommon"):
+    if len(args) >= 3 and args[0] in LETTER_MODES and args[1] in LETTER_SETS:
         return f"{args[0]}.{args[1]}", args[2]
     if len(args) >= 2 and is_valid_mode(args[0]):
         return args[0], args[1]
@@ -850,18 +568,16 @@ async def pantau_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "Contoh: /pantau tamping adnan\n"
             "Mode: " + ", ".join(GENERATORS.keys()) + "\n"
             "Pilihan huruf (tamping/tamhur/tamdal): rata, tidakrata, vokal, cadel\n"
-            "Contoh: /pantau tamping rata adnan\n"
-            "Minimal huruf: ganhur & switch 5, mode lain 4\n"
-            "Pantauan lewat web (tanpa akun), jalan terus sampai kamu /batal."
+            "Contoh: /pantau tamping rata adnan"
         )
         return
 
-    min_len = min_base_len(mode_key)
-    if len(base) < min_len:
-        await update.message.reply_text(
-            f"❌ @{base} cuma {len(base)} huruf. "
-            f"Mode {mode_key.replace('.', ' ')} butuh minimal {min_len} huruf."
-        )
+    if not clients and not WATCH_USE_WEB:
+        await update.message.reply_text("❌ Belum ada akun Telethon yang aktif.")
+        return
+
+    if WATCH_ACCOUNT and not any(client_acc.get(c) == WATCH_ACCOUNT for c in clients):
+        await update.message.reply_text(f"❌ SESSION_{WATCH_ACCOUNT} tidak aktif / gagal login.")
         return
 
     total = len(build_candidates(mode_key, base))
@@ -871,8 +587,8 @@ async def pantau_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if start_watch(context.application, mode_key, base):
         await update.message.reply_text(
-            f"👁️ Mulai memantau {mode_key.replace('.', ' ')} {base} ({total} variasi) lewat web.\n"
-            f"Kamu dapat notif tiap ada yang available, pantauan jalan terus sampai kamu stop.\n"
+            f"👁️ Mulai memantau {mode_key.replace('.', ' ')} {base} ({total} variasi).\n"
+            f"Kalau ada yang available {'langsung dikeep' if (WATCH_AUTOCLAIM and not WATCH_USE_WEB) else 'kamu dapat notif'}.\n"
             f"Batalin: /batal {mode_key.replace('.', ' ')} {base}"
         )
     else:
@@ -910,46 +626,25 @@ async def daftar_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, reply_markup=markup)
 
 # ================== DAFTAR VARIAN (INLINE) ==================
-# Batas karakter isi per halaman (limit Telegram 4096, sisanya buat header).
-# Username disambung dengan spasi tanpa \n, jadi base pendek = banyak per halaman,
-# base panjang = lebih sedikit per halaman.
-VL_CHAR_BUDGET = 500
-
-# Mode yang bisa dipilih lewat tombol di hasil list varian
-VL_SWITCH_MODES = ("tamhur", "tamping", "tamdal", "uncommon", "ganhur")
-
-def paginate_variants(items):
-    """Bagi varian ke halaman-halaman berdasarkan total karakter, bukan jumlah tetap."""
-    pages, cur, cur_len = [], [], 0
-    for u in items:
-        add = len(u) + 2  # "@" + username + spasi pemisah
-        if cur and cur_len + add > VL_CHAR_BUDGET:
-            pages.append(cur)
-            cur, cur_len = [], 0
-        cur.append(u)
-        cur_len += add
-    if cur:
-        pages.append(cur)
-    return pages
+VL_PAGE_SIZE = 15
 
 def render_variant_page(mode_key, base, page):
-    """Return (text, markup, jumlah_varian). Tanpa cek available dan tanpa minimal huruf.
-    Semua varian disambung dengan spasi (tanpa \\n) biar hemat halaman."""
-    items = build_candidates(mode_key, base, strict=False)
+    """Return (text, markup, jumlah_varian). Tanpa cek available, cuma menampilkan semua varian."""
+    items = build_candidates(mode_key, base)
     lbl = resolve_mode(mode_key)[1]
     if not items:
-        return f"tidak ada varian valid untuk @{base} ({lbl})", None, 0
+        return f"tidak ada varian valid untuk @{base} ({lbl}), username minimal 5 huruf", None, 0
 
-    pages = paginate_variants(items)
-    total_pages = len(pages)
+    total_pages = -(-len(items) // VL_PAGE_SIZE)
     page = min(max(page, 0), total_pages - 1)
-    # teks polos (tanpa Markdown), disambung spasi biasa
-    body = " ".join(f"@{u}" for u in pages[page])
+    chunk = items[page * VL_PAGE_SIZE:(page + 1) * VL_PAGE_SIZE]
+    # teks polos (tanpa Markdown), jadi "@username" tampil apa adanya
+    rows = [f"@{u}" for u in chunk]
 
     header = f"varian @{base} ({lbl}) ada {len(items)} usn"
     if total_pages > 1:
         header += f"\n{page + 1}/{total_pages}"
-    text = header + "\n\n" + body
+    text = header + "\n\n" + "\n".join(rows)
     return text, variant_keyboard(mode_key, base, page, total_pages), len(items)
 
 def variant_keyboard(mode_key, base, page, total_pages):
@@ -977,27 +672,10 @@ def variant_keyboard(mode_key, base, page, total_pages):
             rows.append([b for b in nav if b])
 
     base_mode = mode_key.split(".")[0]
-    # 'tamping.uncommon' isinya sama dengan uncommon, jadi ditandai sebagai uncommon
-    active_mode = "uncommon" if mode_key.endswith(".uncommon") else base_mode
-
-    # Baris pilihan mode: tamhur / tamping / tamdal / uncommon / ganhur
-    mbtns = []
-    for m in VL_SWITCH_MODES:
-        mdata = f"vl_{m}_{base}_0"
-        if len(mdata.encode()) > 64:
-            continue
-        label = GENERATORS[m][1]
-        mbtns.append(InlineKeyboardButton(f"• {label} •" if m == active_mode else label, callback_data=mdata))
-    for i in range(0, len(mbtns), 3):
-        rows.append(mbtns[i:i + 3])
-
-    # Pilihan set huruf, khusus mode tamping / tamhur / tamdal
-    if base_mode in LETTER_MODES and active_mode != "uncommon":
+    if base_mode in LETTER_MODES:
         cur = mode_key.split(".")[1] if "." in mode_key else "all"
         fbtns = []
         for key, label in LETTER_LABELS.items():
-            if key == "uncommon":
-                continue  # uncommon sudah ada di baris mode
             target = base_mode if key == "all" else f"{base_mode}.{key}"
             data = f"vl_{target}_{base}_0"
             if len(data.encode()) > 64:
@@ -1012,161 +690,74 @@ def variant_keyboard(mode_key, base, page, total_pages):
 async def inline_query(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.inline_query.query.strip()
     user = update.inline_query.from_user
+    uid = user.id
 
-    if user.id in BANNED_USERS:
+    if uid in BANNED_USERS:
         return
 
-    save_user(user.id)
+    save_user(uid)
 
     if not query:
         results = [
             InlineQueryResultArticle(
-                id="help",
-                title="Username Hunter",
-                description="Ketik username untuk memilih kategori.",
+                id="info",
+                title="⚠️ hi",
+                description="bot ini khusus gw dan temen temen gw, selain itu gw ban",
                 input_message_content=InputTextMessageContent(
-                    "Contoh: @sunless2bot adnan"
+                    "@rsunless's"
+                )
+            ),
+            InlineQueryResultArticle(
+                id="help",
+                title="misal",
+                description="anjay, uncommon anjay, tamping anjay, ganhur anjay, dll",
+                input_message_content=InputTextMessageContent(
+                    "Contoh penggunaan:\n"
+                    " @sunless2bot adnan\n"
+                    " @sunless2bot uncommon adnan\n"
+                    " @sunless2bot tamdal adnan\n"
+                    " @sunless2bot tamping rata adnan"
                 )
             )
         ]
         await update.inline_query.answer(results, cache_time=1)
         return
 
-    parts = query.replace("@", " ").split()
-    mode_key, base = parse_mode_base(parts)
-
+    mode_key, base = parse_mode_base(query.replace("@", " ").split())
     if not base:
         return
+    mode_label = resolve_mode(mode_key)[1]
 
-    base = base.lower().lstrip("@")
+    loading_text = f"Klik tombol di bawah untuk mulai scan @{base} ({mode_label})..."
 
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,31}", base):
-        return
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("Mulai Scan", callback_data=f"runlive_{mode_key}_{base}")
+    ]])
 
-    results = []
-    query_id = str(int(time.time() * 1000))
+    results = [
+        InlineQueryResultArticle(
+            id=f"s{int(time.time())}",
+            title=f"Scan @{base} ({mode_label})",
+            description=f"Scan variasi username @{base}",
+            input_message_content=InputTextMessageContent(loading_text),
+            reply_markup=keyboard
+        )
+    ]
 
-    # Input hanya username: tampilkan menu kategori scan.
-    if len(parts) == 1:
-        category_modes = [
-            ("tamhur", "TAMHUR"),
-            ("tamping", "TAMPING"),
-            ("tamdal", "TAMDAL"),
-            ("uncommon", "UNCOMMON"),
-            ("ganhur", "GANHUR"),
-            ("switch", "SWITCH"),
-            ("kurhur", "KURHUR"),
-            ("rata", "RATA"),
-            ("tidakrata", "TIDAK RATA"),
-            ("vokal", "VOKAL"),
-        ]
-
-        buttons = []
-
-        for mode, label in category_modes:
-            if len(base) < min_base_len(mode):
-                continue
-
-            buttons.append(
-                InlineKeyboardButton(
-                    label,
-                    callback_data=f"runlive_{mode}_{base}"
-                )
-            )
-
-        rows = [
-            buttons[i:i + 2]
-            for i in range(0, len(buttons), 2)
-        ]
-
-        if rows:
-            results.append(
-                InlineQueryResultArticle(
-                    id=f"menu_{query_id}",
-                    title=f"Pilih kategori scan @{base}",
-                    description="Pilih kategori untuk mengecek username available.",
-                    input_message_content=InputTextMessageContent(
-                        f"Username Hunter\n\nTarget: @{base}\n"
-                        "Pilih kategori scan di bawah."
-                    ),
-                    reply_markup=InlineKeyboardMarkup(rows)
-                )
-            )
-        else:
-            results.append(
-                InlineQueryResultArticle(
-                    id=f"short_{query_id}",
-                    title=f"Username @{base} terlalu pendek",
-                    description="Belum memenuhi minimal karakter untuk scan.",
-                    input_message_content=InputTextMessageContent(
-                        f"Username @{base} terlalu pendek untuk scan."
-                    )
-                )
-            )
-
-        # List varian default tetap menggunakan TAMHUR.
-        mode_key = "tamhur"
-
-    else:
-        # Input dengan mode, misalnya: uncommon adnan
-        if not is_valid_mode(mode_key):
-            return
-
-        min_len = min_base_len(mode_key)
-        mode_label = resolve_mode(mode_key)[1]
-
-        if len(base) >= min_len:
-            keyboard = InlineKeyboardMarkup([[
-                InlineKeyboardButton(
-                    "Mulai Scan",
-                    callback_data=f"runlive_{mode_key}_{base}"
-                )
-            ]])
-
-            results.append(
-                InlineQueryResultArticle(
-                    id=f"scan_{query_id}",
-                    title=f"Scan @{base} ({mode_label})",
-                    description="Tekan untuk memasukkan scan ke antrean.",
-                    input_message_content=InputTextMessageContent(
-                        f"Scan @{base} ({mode_label}) siap dimulai."
-                    ),
-                    reply_markup=keyboard
-                )
-            )
-        else:
-            results.append(
-                InlineQueryResultArticle(
-                    id=f"short_{query_id}",
-                    title=f"Scan tidak tersedia (minimal {min_len} huruf)",
-                    description=f"@{base} hanya memiliki {len(base)} huruf.",
-                    input_message_content=InputTextMessageContent(
-                        f"Mode {mode_label} membutuhkan minimal "
-                        f"{min_len} huruf. @{base} hanya memiliki "
-                        f"{len(base)} huruf."
-                    )
-                )
-            )
-
-    # Daftar varian tetap tersedia dan tidak melakukan pengecekan.
-    list_text, list_markup, n_items = render_variant_page(
-        mode_key, base, 0
-    )
-
+    # Daftar semua varian (tanpa cek available)
+    list_text, list_markup, n_items = render_variant_page(mode_key, base, 0)
     if n_items:
         results.append(
             InlineQueryResultArticle(
-                id=f"list_{query_id}",
-                title=f"Daftar varian @{base}",
-                description=f"Tampilkan {n_items} variasi username.",
+                id=f"l{int(time.time())}",
+                title=f"Varian {base} ({mode_label})",
+                description=f"Tampilkan {n_items} varian username",
                 input_message_content=InputTextMessageContent(list_text),
                 reply_markup=list_markup
             )
         )
 
-    if results:
-        await update.inline_query.answer(results, cache_time=1)
-
+    await update.inline_query.answer(results, cache_time=1)
 
 # ================== CALLBACK QUERY HANDLER ==================
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1227,84 +818,116 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     # 1. Trigger Mulai Scan di Channel / Grup
-        # ================== SCAN MASUK ANTREAN ==================
     if data.startswith("runlive_"):
+        _, mode_key, base = data.split("_", 2)
+        await query.answer("Memulai scan...")
+
+        # NOTIFIKASI BARU Dikirim ke Admin HANYA ketika tombol "Mulai Scan" ditekan
+        await notify_admin(context, user, "Eksekusi Scan Username", f"Mode: {mode_key} | Query: @{base}")
+
+        available_clients = [c for c in clients if client_cooldown[c] <= time.time()]
+        if not available_clients:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_msg_id,
+                text="❌ acc gua limit"
+            )
+            return
+
+        gen_func, lbl = resolve_mode(mode_key) or (gen_tamhur, "tamhur")
+        raw_res = gen_func(base)
+        if mode_key == "uncommon":
+            raw_res += gen_canon(base)
+
+        candidates = list(set(raw_res))[:100]
+        found_avail = []
+        last_update_time = time.time()
+
+        sem = asyncio.Semaphore(max(1, len(available_clients)))
+
+        async def worker(u):
+            nonlocal last_update_time
+            async with sem:
+                for _ in range(2):
+                    c = get_available_client()
+                    if not c:
+                        await asyncio.sleep(0.2)
+                        continue
+                    try:
+                        await asyncio.sleep(random.uniform(0.2, 0.4))
+
+                        ok = await asyncio.wait_for(
+                            c(functions.account.CheckUsernameRequest(u)),
+                            timeout=4.0
+                        )
+
+                        if ok:
+                            res_str = f"🟢 @{u}"
+                            found_avail.append(res_str)
+
+                            now = time.time()
+                            if now - last_update_time > 3.0:
+                                last_update_time = now
+                                live_text = (
+                                    f"scanning @{base} ({lbl})...\n"
+                                    f"ditemukan: {len(found_avail)}\n\n" +
+                                    "\n".join(found_avail[:15]) +
+                                    ("\n..." if len(found_avail) > 15 else "")
+                                )
+                                try:
+                                    await context.bot.edit_message_text(
+                                        inline_message_id=inline_msg_id,
+                                        text=live_text
+                                    )
+                                except Exception:
+                                    pass
+                            return res_str
+                        return None
+                    except FloodWaitError as e:
+                        logger.warning(f"⚠️ Account terkena FloodWait {e.seconds}s.")
+                        client_cooldown[c] = time.time() + e.seconds + 5
+                        continue
+                    except asyncio.TimeoutError:
+                        client_cooldown[c] = time.time() + 10
+                        continue
+                    except Exception:
+                        return None
+                return None
+
+        await asyncio.gather(*(worker(u) for u in candidates))
+
+        if not found_avail:
+            await context.bot.edit_message_text(
+                inline_message_id=inline_msg_id,
+                text=f"❌ @{base} ({lbl}) ga ada atau akun gua limit jadi gak nemu"
+            )
+            return
+
+        pages = chunk_results(found_avail, chunk_size=15)
+
+        SCAN_CACHE[inline_msg_id] = {
+            "pages": pages,
+            "mode_label": lbl,
+            "base": base,
+            "mode_key": mode_key
+        }
+
+        page_text = (
+            f"hasil scan untuk @{base} ({lbl})"
+            f" ada {len(found_avail)} usn\n\n" +
+            "\n".join(pages[0])
+        )
+
+        reply_markup = build_pagination_keyboard(0, len(pages), base, mode_key)
+
         try:
-            _, mode_key, base = data.split("_", 2)
-        except ValueError:
-            await query.answer("Format scan tidak valid.", show_alert=True)
-            return
-
-        if not is_valid_mode(mode_key):
-            await query.answer("Kategori tidak valid.", show_alert=True)
-            return
-
-        if not inline_msg_id:
-            await query.answer(
-                "Gunakan tombol dari pesan inline.",
-                show_alert=True
+            await context.bot.edit_message_text(
+                inline_message_id=inline_msg_id,
+                text=page_text,
+                reply_markup=reply_markup
             )
-            return
+        except Exception as e:
+            logger.error(f"Gagal update hasil akhir: {e}")
 
-        if len(base) < min_base_len(mode_key):
-            await query.answer(
-                f"Minimal {min_base_len(mode_key)} huruf.",
-                show_alert=True
-            )
-            return
-
-        if not clients:
-            await query.answer(
-                "Tidak ada akun Telethon aktif.",
-                show_alert=True
-            )
-            return
-
-        if user.id in SCAN_USER_IDS:
-            await query.answer(
-                "Kamu masih memiliki scan yang berjalan atau mengantre.",
-                show_alert=True
-            )
-            return
-
-        success, position = enqueue_scan(
-            user_id=user.id,
-            inline_msg_id=inline_msg_id,
-            mode_key=mode_key,
-            base=base
-        )
-
-        if not success:
-            await query.answer(
-                "Kamu sudah memiliki scan di antrean.",
-                show_alert=True
-            )
-            return
-
-        _, label = resolve_mode(mode_key)
-
-        await query.answer("Scan masuk antrean!")
-
-        await context.bot.edit_message_text(
-            inline_message_id=inline_msg_id,
-            text=(
-                f"📥 Scan masuk antrean!\n\n"
-                f"Username: @{base}\n"
-                f"Kategori: {label}\n"
-                f"Posisi antrean: #{position}\n"
-                f"Total kandidat: {len(build_candidates(mode_key, base))}\n\n"
-                f"Scan akan berjalan otomatis setelah giliran tiba."
-            )
-        )
-
-        await notify_admin(
-            context,
-            user,
-            "Scan Masuk Antrean",
-            f"Mode: {mode_key} | Username: @{base} | Posisi: {position}"
-        )
-
-        return
     # 2. Handler Pindah Halaman
     elif data.startswith("page_"):
         _, mode_key, base, page_idx = data.split("_", 3)
@@ -1402,7 +1025,7 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
                 try:
                     # Ambil User ID dari teks notifikasi
                     target_id = int(rep_text.split("ID:")[1].split()[0].replace("`", ""))
-                    await context.bot.send_message(chat_id=target_id, text=f"💬 **Pesan dari Admin:**\n{msg_text}", parse_mode="Markdown")
+                    await context.bot.send_message(chat_id=target_id, text=f"{msg_text}", parse_mode="Markdown")
                     await update.message.reply_text(f"✅ Balasan berhasil dikirim ke `{target_id}`", parse_mode="Markdown")
                     return
                 except Exception as e:
@@ -1430,134 +1053,22 @@ async def handle_private_message(update: Update, context: ContextTypes.DEFAULT_T
 
     try:
         await context.bot.send_message(chat_id=ADMIN_ID, text=admin_msg, parse_mode="Markdown", reply_markup=reply_kb)
-        await update.message.reply_text("")
+        await update.message.reply_text("...")
     except Exception as e:
         logger.error(f"Gagal: {e}")
 
-# ================== PANTAU REPLY DI GRUP (HASIL INLINE BOT) ==================
-async def handle_group_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    msg = update.message
-    if not msg or not msg.reply_to_message:
-        return
-
-    replied = msg.reply_to_message
-    # hanya tangkap reply ke pesan yang dikirim via bot ini
-    if not replied.via_bot or replied.via_bot.id != context.bot.id:
-        return
-
-    user = msg.from_user
-    if user.id in BANNED_USERS:
-        return
-
-    chat = msg.chat
-    chat_name = chat.title or chat.username or str(chat.id)
-    full_name = f"{user.first_name or ''} {user.last_name or ''}".strip()
-    username = f"@{user.username}" if user.username else "tanpa username"
-
-    # teks asli pesan inline yang dibalas
-    original_text = replied.text or replied.caption or "(bukan teks)"
-    reply_text = msg.text or msg.caption or "(bukan teks)"
-
-    notif = (
-        f"\U0001f4ac **Reply ke pesan bot (GC)**\n"
-        f"\u2022 Grup: {chat_name}\n"
-        f"\u2022 Dari: {full_name} ({username})\n"
-        f"\u2022 ID: `{user.id}`\n\n"
-        f"\U0001f4c4 **Pesan asli:**\n{original_text[:200]}\n\n"
-        f"\u21a9\ufe0f **Reply-nya:**\n{reply_text[:500]}"
-    )
-
-    try:
-        await context.bot.send_message(chat_id=ADMIN_ID, text=notif, parse_mode="Markdown")
-    except Exception as e:
-        logger.error(f"Gagal kirim notif reply GC: {e}")
-
-# ================== [TAMBAHAN] AUTO BAN SAAT LEFT CHANNEL ==================
-async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    cmu = update.chat_member
-    if not cmu:
-        return
-
-    chat = cmu.chat
-    if chat.type != "channel" or chat.id not in AUTOBAN_CHANNELS:
-        return
-
-    target = cmu.new_chat_member.user
-    if target.is_bot or target.id == ADMIN_ID:
-        return
-
-    old = cmu.old_chat_member
-    new = cmu.new_chat_member
-
-    # sebelumnya member (atau restricted tapi masih member), sekarang left
-    was_member = old.status == ChatMember.MEMBER or (
-        old.status == ChatMember.RESTRICTED and getattr(old, "is_member", False)
-    )
-    left_now = new.status == ChatMember.LEFT
-    voluntary = cmu.from_user.id == target.id  # left sendiri, bukan di-kick admin
-
-    if not (was_member and left_now and voluntary):
-        return
-
-    if target.id in BANNED_USERS:
-        return
-
-    # ban di bot, tanpa notifikasi ke admin
-    save_ban(target.id)
-    logger.info(f"🚫 Auto-ban {target.id} (left {chat.title or chat.id})")
-
 # ================== POST INIT & MAIN ==================
 async def post_init(application):
-    global SCAN_WORKER_TASK
-
-    logger.info("⚙️ Inisialisasi 10 slot Telethon...")
-
+    logger.info("⚙️ Inisialisasi Telethon sessions...")
     await init_clients()
+    logger.info(f"📊 Total akun aktif: {len(clients)} akun.")
 
-    logger.info(
-        f"📊 Total akun aktif: {len(clients)}/10"
-    )
-
-    # Satu worker untuk antrean global.
-    SCAN_WORKER_TASK = asyncio.create_task(
-        scan_queue_worker(application)
-    )
-
-    # Lanjutkan pantauan web setelah restart.
-    for mode_key, base in load_watchlist():
-        if is_valid_mode(mode_key):
-            start_watch(application, mode_key, base)
-            logger.info(f"♻️ Lanjut memantau {mode_key} {base}")
-
-async def queue_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != ADMIN_ID:
-        return
-
-    waiting = list(SCAN_QUEUE._queue)
-
-    lines = ["📋 STATUS SCAN QUEUE"]
-
-    if SCAN_ACTIVE:
-        lines.append(
-            f"\n🔄 Sedang berjalan:\n"
-            f"@{SCAN_ACTIVE['base']} ({SCAN_ACTIVE['mode_key']})"
-        )
-    else:
-        lines.append("\nTidak ada scan aktif.")
-
-    lines.append(f"\nAntrean menunggu: {len(waiting)}")
-
-    for index, job in enumerate(waiting[:20], start=1):
-        lines.append(
-            f"{index}. @{job['base']} ({job['mode_key']})"
-        )
-
-    if len(waiting) > 20:
-        lines.append(f"... dan {len(waiting) - 20} scan lainnya.")
-
-    lines.append(f"\nAkun aktif: {len(clients)}/10")
-
-    await update.message.reply_text("\n".join(lines))
+    # Lanjutkan pantauan yang tersimpan sebelum bot restart
+    if clients or WATCH_USE_WEB:
+        for (mode_key, base) in load_watchlist():
+            if is_valid_mode(mode_key):
+                start_watch(application, mode_key, base)
+                logger.info(f"♻️ Lanjut memantau {mode_key} {base}")
 
 def main():
     load_bans()
@@ -1577,7 +1088,6 @@ def main():
     app.add_handler(CommandHandler("batal", batal_cmd))
     app.add_handler(CommandHandler("daftar", daftar_cmd))
     app.add_handler(CommandHandler("cek", cek_cmd))
-    app.add_handler(CommandHandler("limit", limit_cmd))
 
     app.add_handler(InlineQueryHandler(inline_query))
     app.add_handler(CallbackQueryHandler(handle_callback))
@@ -1585,23 +1095,8 @@ def main():
     # Handler pesan PM/PC (Private Chat)
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_private_message))
 
-    # Tangkap reply ke pesan inline di grup
-    app.add_handler(MessageHandler(
-        (filters.ChatType.GROUPS) & filters.TEXT & filters.REPLY & ~filters.COMMAND,
-        handle_group_reply
-    ))
-    app.add_handler(MessageHandler(filters.ChatType.GROUPS & filters.REPLY & ~filters.COMMAND, handle_group_reply))
-
-    # [TAMBAHAN] Auto-ban user yang left channel
-    app.add_handler(ChatMemberHandler(handle_chat_member, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(CommandHandler("queue", queue_cmd))
-
     logger.info("🚀 Bot berjalan...")
-    # [DIUBAH] ditambah allowed_updates supaya update chat_member diterima
-    app.run_polling(
-        drop_pending_updates=True,
-        allowed_updates=["message", "inline_query", "callback_query", "chat_member"],
-    )
+    app.run_polling(drop_pending_updates=True)
 
 if __name__ == "__main__":
     main()
